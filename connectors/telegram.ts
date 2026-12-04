@@ -1159,6 +1159,9 @@ export class TelegramConnector extends BaseConnector<ChatSession> {
     if (originalQuery.startsWith("/")) {
       const cmdName = originalQuery.slice(1).split(" ")[0].toLowerCase()
       if (["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"].includes(cmdName) || this.isCustomCommand(cmdName)) {
+        // Custom commands execute a local process — rate-limit them like
+        // regular queries; built-in read-only bridge commands stay open.
+        if (this.isCustomCommand(cmdName) && !this.checkRateLimit(ctx.userId)) return
         const session = this.sessionManager.get(ctx.sessionId)
         const openCodeCommands = session?.client.availableCommands || []
         await this.handleCommand(

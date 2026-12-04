@@ -509,6 +509,9 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
         const cmdName = query.slice(1).split(" ")[0].toLowerCase()
         const bridgeCommands = ["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"]
         if (bridgeCommands.includes(cmdName) || this.isCustomCommand(cmdName)) {
+          // Custom commands execute a local process — rate-limit them like
+          // regular queries; built-in read-only bridge commands stay open.
+          if (this.isCustomCommand(cmdName) && !this.checkRateLimit(context.userId)) return
           const openCodeCommands = existingSession?.client.availableCommands || []
           await this.handleCommand(context.sessionId, query, async (text) => {
             await this.sendReply(context, text)
