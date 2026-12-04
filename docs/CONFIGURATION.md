@@ -98,6 +98,51 @@ Commands when enabled:
 
 `connectors` limits where the picker is available. If empty, all connectors may use it. Keep it disabled for shared rooms unless the session paths and history are safe to expose there.
 
+## Per-room workspaces (Matrix)
+
+By default every Matrix thread gets its own cache workspace under
+`~/.cache/opencode-chat-bridge/sessions/matrix/…` with the bridge's
+`opencode.json`/`AGENTS.md` copied in. A room can instead be pinned to a real
+directory (typically a repository checkout) with `matrix.rooms`:
+
+```json
+{
+  "matrix": {
+    "rooms": {
+      "!AbCdEf123:example.org": {
+        "workspace": "/home/user/Programming/my-repo",
+        "agentsMd": "/home/user/AGENTS.md"
+      }
+    }
+  }
+}
+```
+
+Keys are room IDs (`!…:server`), not room display names. With thread
+isolation enabled every thread of the bound room shares the same workspace
+cwd. `agentsMd` is optional.
+
+Behavior for a bound room:
+
+- ACP sessions run with `cwd = workspace`; **no cache workspace is created**
+  and the bridge's `opencode.json`/`AGENTS.md`/ACP profile are **not copied** —
+  the repo is responsible for its own configs, and OpenCode loads the global
+  `~/.config/opencode` on its own.
+- If `agentsMd` is set **and the workspace has no `AGENTS.md` of its own**,
+  the file is copied into the workspace. This **mutates the workspace** (in a
+  repo checkout it creates an untracked `AGENTS.md` — expected and user-editable
+  afterwards). If the workspace already has one, nothing is copied. If the
+  `agentsMd` source path is missing, a warning is logged and the session
+  continues without seeding.
+- If the `workspace` path does not exist, the binding is skipped with a logged
+  warning and the room falls back to the default cache workspace.
+- Session store entries for bound rooms carry `cwd = workspace`, so sessions
+  survive restarts (resume matches the workspace cwd). Retention cleanup only
+  removes directories under the session base dir — bound workspaces are never
+  touched.
+
+Rooms without a `rooms` entry behave exactly as before (cache workspaces).
+
 ## opencode.json (OpenCode backend)
 
 The `opencode.json` file defines the secure OpenCode agent configuration:
