@@ -859,11 +859,21 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     let session = this.sessionManager.get(id)
     
     if (!session) {
-      const sessionDir = getSessionDir(this.config.connector, id)
-      ensureSessionDir(sessionDir)
-      copyOpenCodeConfig(sessionDir)  // Apply security permissions
-      copyACPProfile(sessionDir, this.acpConfig.profileDir)
+      // A room may pin its sessions to a real workspace (per-room binding).
+      // Bound rooms skip the per-thread cache workspace entirely: no cache
+      // dir creation and no config copying — the workspace is owned by the
+      // user/repo and OpenCode picks up the global ~/.config/opencode there.
+      const boundWorkspace = this.resolveSessionWorkspace(id)
+      const sessionDir = boundWorkspace ?? getSessionDir(this.config.connector, id)
+      if (!boundWorkspace) {
+        ensureSessionDir(sessionDir)
+        copyOpenCodeConfig(sessionDir)  // Apply security permissions
+        copyACPProfile(sessionDir, this.acpConfig.profileDir)
+      }
       const canonicalDir = fs.realpathSync(sessionDir)
+      if (boundWorkspace) {
+        this.log(`Room workspace binding: ${id} -> ${canonicalDir}`)
+      }
       const client = this.createACPClient(canonicalDir)
       
       try {
@@ -904,6 +914,16 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     }
     
     return session
+  }
+
+  /**
+   * Resolve an optional per-room workspace binding for a thread/session id.
+   * Returns the absolute workspace path whose directory should host the ACP
+   * session (cwd), or null to use the default per-thread cache workspace.
+   * Override in connectors that support room bindings (Matrix).
+   */
+  protected resolveSessionWorkspace(_id: string): string | null {
+    return null
   }
 
   /**

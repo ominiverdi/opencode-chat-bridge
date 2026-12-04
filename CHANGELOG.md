@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Per-room workspace binding (Matrix)** - Set `matrix.rooms` to pin a room
+  (by room ID) to a real workspace directory: sessions in that room run with
+  `cwd = workspace` instead of a per-thread cache workspace, the bridge stops
+  copying its own configs there, and an optional `agentsMd` seeds the
+  workspace's `AGENTS.md` only when it has none of its own.
+
 ## [0.7.1] - 2026-09-18
 
 ### Fixed

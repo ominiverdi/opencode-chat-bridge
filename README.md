@@ -289,6 +289,10 @@ OpenCode loads `AGENTS.md` for model instructions. A global file at `~/.config/o
 
 This project includes its own `AGENTS.md` that gets copied to session directories, overriding the global one. This ensures consistent behavior across chat sessions regardless of your personal OpenCode configuration.
 
+### Per-room workspaces (Matrix)
+
+A Matrix room can be pinned to a real directory (repo checkout) via the optional `matrix.rooms` map in `chat-bridge.json`: sessions in that room run with `cwd = workspace` instead of the per-thread cache workspace, and the bridge stops copying its own configs there. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#per-room-workspaces-matrix) for the exact semantics (including the optional `agentsMd` seeding, which writes into the workspace).
+
 ## Security
 
 Permissions are enforced by OpenCode at the execution level, not via prompts. Even if a malicious prompt tricks the model, OpenCode blocks the action:
