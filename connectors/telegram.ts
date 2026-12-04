@@ -1158,7 +1158,7 @@ export class TelegramConnector extends BaseConnector<ChatSession> {
     // Bridge-local commands
     if (originalQuery.startsWith("/")) {
       const cmdName = originalQuery.slice(1).split(" ")[0].toLowerCase()
-      if (["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"].includes(cmdName)) {
+      if (["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"].includes(cmdName) || this.isCustomCommand(cmdName)) {
         const session = this.sessionManager.get(ctx.sessionId)
         const openCodeCommands = session?.client.availableCommands || []
         await this.handleCommand(

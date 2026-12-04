@@ -562,7 +562,8 @@ export class CommandHandler {
     trigger: string, 
     botName: string, 
     openCodeCommands?: { name: string; description: string }[],
-    sessionPickerEnabled = false
+    sessionPickerEnabled = false,
+    customCommands?: { name: string; description: string }[]
   ): string {
     let msg = `${botName} - OpenCode Chat Bridge\n\n`
     msg += `Bridge commands:\n`
@@ -584,6 +585,13 @@ export class CommandHandler {
       msg += `\nOpenCode commands:\n`
       for (const cmd of openCodeCommands) {
         msg += `- /${cmd.name} - ${cmd.description}\n`
+      }
+    }
+
+    if (customCommands && customCommands.length > 0) {
+      msg += `\nCustom commands (execute locally, no AI involved):\n`
+      for (const cmd of customCommands) {
+        msg += `- /${cmd.name} - ${cmd.description || "custom command"}\n`
       }
     }
     
@@ -1210,8 +1218,8 @@ export abstract class BaseConnector<TSession extends BaseSession> {
    * Resolve an optional per-room workspace binding for a thread/session id.
    * Returns the absolute workspace path whose directory should host the ACP
    * session (cwd), or null when the room has no binding. Added for the
-   * {workspace} placeholder of customCommands; PR #84 (per-room workspace
-   * binding) overrides it with the real resolution.
+   * {workspace} placeholder of customCommands; the per-room workspace
+   * binding feature (matrix.rooms) overrides it with the real resolution.
    */
   protected resolveSessionWorkspace(_id: string): string | null {
     return null
@@ -1248,7 +1256,10 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     args: string[]
   ): { name: string; args: string; config: CustomCommandConfig } | null {
     const customCommands = getConfig().customCommands || {}
-    const keys = Object.keys(customCommands).filter((key) => customCommands[key]?.exec?.length > 0)
+    const keys = Object.keys(customCommands).filter((key) =>
+      Object.hasOwn(customCommands, key) &&
+      (customCommands[key]?.exec?.length ?? 0) > 0,
+    )
     if (keys.length === 0) return null
 
     const build = (name: string, argText: string) => ({
@@ -1257,7 +1268,7 @@ export abstract class BaseConnector<TSession extends BaseSession> {
       config: customCommands[name],
     })
 
-    if (customCommands[cmdName]) {
+    if (Object.hasOwn(customCommands, cmdName)) {
       return build(cmdName, args.join(" ").trim())
     }
 
@@ -1272,6 +1283,24 @@ export abstract class BaseConnector<TSession extends BaseSession> {
   }
 
   private async handleCustomCommand(
+    id: string,
+    command: { name: string; args: string; config: CustomCommandConfig },
+    sendFn: (text: string) => Promise<void>
+  ): Promise<boolean> {
+    if (this.isQueryActive(id)) {
+      await sendFn("A command is still running in this thread. Wait for it to finish.")
+      return true
+    }
+
+    const markDone = this.markQueryActive(id, () => {})
+    try {
+      return await this.executeCustomCommand(id, command, sendFn)
+    } finally {
+      this.markQueryDone(id, markDone)
+    }
+  }
+
+  private async executeCustomCommand(
     id: string,
     command: { name: string; args: string; config: CustomCommandConfig },
     sendFn: (text: string) => Promise<void>
@@ -1293,7 +1322,12 @@ export abstract class BaseConnector<TSession extends BaseSession> {
           .replace(/\{threadId\}/g, id)
           .replace(/\{workspace\}/g, workspace ?? ""),
       )
-      .filter((part) => part !== "")
+    // Empty argv items are the operator's business (positional placeholders);
+    // only the executable itself must be non-empty.
+    if (!argv[0]) {
+      await sendFn(`Custom command "${command.name}" resolved to an empty executable — check its "exec" entries and placeholders.`)
+      return true
+    }
 
     const timeoutMs = config.timeoutMs ?? 30_000
     const maxOutputChars = config.maxOutputChars ?? 4000
@@ -1301,13 +1335,56 @@ export abstract class BaseConnector<TSession extends BaseSession> {
 
     try {
       const output = await new Promise<string>((resolve, reject) => {
-        const child = spawn(argv[0], argv.slice(1), { timeout: timeoutMs })
+        // Streaming UTF-8 decoding: a multibyte code point split across
+        // stdout chunks must not turn into U+FFFD garbage.
+        const decoder = new TextDecoder()
         let captured = ""
-        child.stdout.on("data", (data) => (captured += data.toString()))
-        child.stderr.on("data", (data) => (captured += data.toString()))
-        child.on("error", reject)
-        child.on("close", (code) => {
+        // Hard cap on captured bytes: past it, appending stops and the child
+        // is killed so a runaway command cannot exhaust memory.
+        const captureLimitBytes = 1024 * 1024
+        let capped = false
+        let timedOut = false
+        let sigtermTimer: ReturnType<typeof setTimeout> | null = null
+        let sigkillTimer: ReturnType<typeof setTimeout> | null = null
+
+        const child = spawn(argv[0], argv.slice(1))
+        const capture = (data: Uint8Array) => {
+          if (capped) return
+          captured += decoder.decode(data, { stream: true })
+          if (captured.length >= captureLimitBytes) {
+            capped = true
+            captured = captured.slice(0, captureLimitBytes)
+            child.kill("SIGKILL")
+          }
+        }
+        child.stdout?.on("data", capture)
+        child.stderr?.on("data", capture)
+
+        // SIGTERM at the timeout, SIGKILL escalation, so a stuck child cannot
+        // hang the thread forever.
+        const finishTimers = () => {
+          if (sigtermTimer) clearTimeout(sigtermTimer)
+          if (sigkillTimer) clearTimeout(sigkillTimer)
+        }
+        sigtermTimer = setTimeout(() => {
+          timedOut = true
+          child.kill("SIGTERM")
+          sigkillTimer = setTimeout(() => child.kill("SIGKILL"), 5000)
+        }, timeoutMs)
+
+        child.on("error", (error) => {
+          finishTimers()
+          reject(error)
+        })
+        child.on("close", (code, signal) => {
+          finishTimers()
+          captured += decoder.decode()
           const trimmed = captured.trim()
+          if (timedOut || signal === "SIGTERM" || signal === "SIGKILL") {
+            const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
+            resolve(`⚠️ ${command.name} timed out after ${seconds}s${capped ? " (output exceeded the capture limit)" : ""}:\n${trimmed}`)
+            return
+          }
           resolve(
             code === 0
               ? trimmed
@@ -1316,13 +1393,15 @@ export abstract class BaseConnector<TSession extends BaseSession> {
         })
       })
 
+      // Truncate by code points so a cut inside a multibyte character or an
+      // emoji cannot produce replacement garbage.
       let message = output || "(no output)"
-      if (message.length > maxOutputChars) {
-        message = `${message.slice(0, maxOutputChars)}\n… (truncated)`
+      const outputChars = Array.from(message)
+      if (outputChars.length > maxOutputChars) {
+        message = `${outputChars.slice(0, maxOutputChars).join("")}\n… (truncated)`
       }
       await sendFn(message)
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
       const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
       await sendFn(this.userErrorMessage(`Command "${command.name}" failed after ${seconds}s.`, error))
     }
@@ -1922,11 +2001,14 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     sendFn: (text: string) => Promise<void>,
     openCodeCommands?: OpenCodeCommand[]
   ): Promise<boolean> {
+    const customCommands = Object.entries(getConfig().customCommands || {})
+      .map(([name, config]) => ({ name, description: config.description || "" }))
     const message = CommandHandler.formatHelpMessage(
       this.config.trigger,
       this.config.botName,
       openCodeCommands,
-      this.isSessionPickerEnabled()
+      this.isSessionPickerEnabled(),
+      customCommands
     )
     await sendFn(message)
     return true

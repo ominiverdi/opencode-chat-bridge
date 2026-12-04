@@ -508,7 +508,7 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
       if (query.startsWith("/")) {
         const cmdName = query.slice(1).split(" ")[0].toLowerCase()
         const bridgeCommands = ["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"]
-        if (bridgeCommands.includes(cmdName)) {
+        if (bridgeCommands.includes(cmdName) || this.isCustomCommand(cmdName)) {
           const openCodeCommands = existingSession?.client.availableCommands || []
           await this.handleCommand(context.sessionId, query, async (text) => {
             await this.sendReply(context, text)

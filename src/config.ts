@@ -327,6 +327,43 @@ function deepMerge<T>(target: T, source: Partial<T>): T {
   return result
 }
 
+
+function normalizeCustomCommands(config: ChatBridgeConfig): void {
+  const raw = config.customCommands
+  if (!raw || typeof raw !== "object") {
+    config.customCommands = {}
+    return
+  }
+
+  const cleaned: Record<string, CustomCommandConfig> = {}
+  for (const [name, value] of Object.entries(raw)) {
+    if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(name)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — name must match [a-zA-Z][a-zA-Z0-9_-]*`)
+      continue
+    }
+    if (!value || typeof value !== "object" || !Array.isArray(value.exec) ||
+        value.exec.length === 0 || !value.exec.every((part: unknown) => typeof part === "string" && part.length > 0)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — "exec" must be a non-empty array of non-empty strings`)
+      continue
+    }
+    if (value.timeoutMs !== undefined && (typeof value.timeoutMs !== "number" || !Number.isFinite(value.timeoutMs) || value.timeoutMs <= 0)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — "timeoutMs" must be a positive number`)
+      continue
+    }
+    if (value.maxOutputChars !== undefined && (typeof value.maxOutputChars !== "number" || !Number.isFinite(value.maxOutputChars) || value.maxOutputChars <= 0)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — "maxOutputChars" must be a positive number`)
+      continue
+    }
+    cleaned[name] = {
+      exec: value.exec,
+      description: typeof value.description === "string" ? value.description : undefined,
+      timeoutMs: value.timeoutMs,
+      maxOutputChars: value.maxOutputChars,
+    }
+  }
+  config.customCommands = cleaned
+}
+
 const TOOL_MESSAGE_MODES = new Set<ToolMessageMode>(["off", "events", "status", "trace"])
 
 function normalizeToolMessages(config: ChatBridgeConfig): void {
@@ -422,6 +459,7 @@ export function loadConfig(configPath?: string): ChatBridgeConfig {
         cachedConfig = deepMerge(defaultConfig, substituted)
         normalizeToolMessages(cachedConfig)
         normalizeWebAttachments(cachedConfig)
+        normalizeCustomCommands(cachedConfig)
         console.log(`[CONFIG] Loaded from ${filePath}`)
         return cachedConfig
       } catch (err) {
@@ -434,6 +472,7 @@ export function loadConfig(configPath?: string): ChatBridgeConfig {
   cachedConfig = deepMerge(defaultConfig, {})
   normalizeToolMessages(cachedConfig)
   normalizeWebAttachments(cachedConfig)
+  normalizeCustomCommands(cachedConfig)
   return cachedConfig
 }
 
