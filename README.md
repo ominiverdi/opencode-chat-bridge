@@ -289,6 +289,10 @@ OpenCode loads `AGENTS.md` for model instructions. A global file at `~/.config/o
 
 This project includes its own `AGENTS.md` that gets copied to session directories, overriding the global one. This ensures consistent behavior across chat sessions regardless of your personal OpenCode configuration.
 
+### Custom commands
+
+Operator-defined `!oc /<command>` invocations can execute local programs (argv, no shell) with output posted back to the thread — see [docs/CONFIGURATION.md](docs/CONFIGURATION.md#custom-commands-customcommands).
+
 ## Security
 
 Permissions are enforced by OpenCode at the execution level, not via prompts. Even if a malicious prompt tricks the model, OpenCode blocks the action:

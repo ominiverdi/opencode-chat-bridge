@@ -98,6 +98,57 @@ Commands when enabled:
 
 `connectors` limits where the picker is available. If empty, all connectors may use it. Keep it disabled for shared rooms unless the session paths and history are safe to expose there.
 
+## Custom commands (`customCommands`)
+
+Operator-defined chat commands that execute a local program instead of talking
+to the LLM. Defined in `chat-bridge.json`:
+
+```json
+{
+  "customCommands": {
+    "profile": {
+      "exec": ["/home/user/bin/switch-oc-profile", "{args}"],
+      "description": "Switch model profile",
+      "timeoutMs": 30000,
+      "maxOutputChars": 4000
+    }
+  }
+}
+```
+
+- Invocation: `!oc /profile go_glm_and_free`, and the `_`-suffix form works too:
+  `!oc /profile_go_glm_and_free` resolves to the `profile` command with the
+  implicit argument `go_glm_and_free` (longest prefix wins; explicit arguments
+  are appended after the implicit one).
+- `exec` is an exact argv (never a shell string) with optional placeholders:
+  `{args}` (command arguments), `{roomId}`, `{threadId}` and `{workspace}`
+  (the room's per-room workspace binding; if the room has none and `exec`
+  uses `{workspace}`, the bridge replies with a configuration hint instead
+  of running the command).
+- stdout and stderr are captured (merged, trimmed) and sent to the thread; a
+  non-zero exit code is rendered as `⚠️ <command> exited with code N`. Output
+  is truncated to `maxOutputChars` (default 4000); the process is killed after
+  `timeoutMs` (default 30000).
+- Regular access gates apply (`allowedUsers`); commands are defined only by
+  the operator in the config file, so anything they execute runs with the
+  bridge user's permissions.
+
+### Plugin commands are silent over ACP
+
+OpenCode plugin commands registered with `ctx.command` (for example a
+`/profile_<name>` command from an OpenCode plugin) execute when forwarded as
+slash prompts, but their results are written to the session history only —
+OpenCode streams nothing back over ACP for them. The bridge detects this
+(instant empty `end_turn` on a slash prompt) and reports it instead of
+retrying with a fresh session:
+
+```text
+✅ The command executed (OpenCode applies it without streaming its result
+over ACP). Use /status or ask the agent to verify the effect.
+```
+
+Use `customCommands` when the command's output must be visible in the chat.
+
 ## opencode.json (OpenCode backend)
 
 The `opencode.json` file defines the secure OpenCode agent configuration:
