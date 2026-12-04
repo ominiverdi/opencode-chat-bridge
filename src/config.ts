@@ -41,6 +41,21 @@ export interface MattermostConfig {
   threadIsolation: boolean // true: per-thread sessions + thread replies, false: per-channel
 }
 
+/**
+ * Operator-defined chat command executed locally (no LLM involved).
+ * `exec` is an exact argv — never a shell string — with optional
+ * placeholders: {args} (command arguments), {roomId}, {threadId} and
+ * {workspace} (the room's per-room workspace binding, if any).
+ */
+export interface CustomCommandConfig {
+  exec: string[]
+  description?: string
+  /** Kill the process after this many ms (default 30000). */
+  timeoutMs?: number
+  /** Truncate captured output to this many chars (default 4000). */
+  maxOutputChars?: number
+}
+
 export interface WhatsAppConfig {
   enabled: boolean
   authFolder: string
@@ -146,6 +161,7 @@ export interface ChatBridgeConfig {
   trigger: string
   rateLimitSeconds: number
   sessionStorePath: string
+  customCommands: Record<string, CustomCommandConfig>
   defaultAgent: string | null
   toolMessages: ToolMessagesConfig
   verboseErrors: boolean  // Send detailed error messages to the user
@@ -166,6 +182,7 @@ const defaultConfig: ChatBridgeConfig = {
   trigger: "!oc",
   rateLimitSeconds: 5,
   sessionStorePath: "./.opencode/chat-sessions.json",
+  customCommands: {},  // Operator-defined local commands; see docs/CONFIGURATION.md
   defaultAgent: null,
   verboseErrors: false,
   toolMessages: {
@@ -379,8 +396,9 @@ let cachedConfig: ChatBridgeConfig | null = null
 export function loadConfig(configPath?: string): ChatBridgeConfig {
   if (cachedConfig) return cachedConfig
   
-  const searchPaths = configPath 
-    ? [configPath]
+  const explicitPath = configPath || process.env.CHAT_BRIDGE_CONFIG
+  const searchPaths = explicitPath
+    ? [explicitPath]
     : [path.join(process.cwd(), "chat-bridge.json")]
   
   for (const filePath of searchPaths) {

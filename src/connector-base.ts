@@ -8,9 +8,10 @@
 
 import fs from "fs"
 import path from "path"
+import { spawn } from "child_process"
 import { createHash } from "crypto"
 import { ACPClient, type ACPSessionInfo, type ActivityEvent, type LoadedSessionHistoryItem, type OpenCodeCommand, type ToolActivityRevision } from "./acp-client"
-import { getConfig, type ACPConfig, type ToolMessageMode, type ToolMessagesConfig } from "./config"
+import { getConfig, type ACPConfig, type CustomCommandConfig, type ToolMessageMode, type ToolMessagesConfig } from "./config"
 import { ACPSessionStore } from "./session-store"
 import { 
   getSessionDir, 
@@ -525,6 +526,18 @@ export class SessionManager<T extends BaseSession> {
  * Formats standardized command responses
  */
 export class CommandHandler {
+  /**
+   * Message for an OpenCode plugin command that executed without streaming:
+   * the effect applied, but OpenCode does not send the command's result over
+   * ACP (it stays in the session history only).
+   */
+  static formatSilentCommandMessage(): string {
+    return (
+      "✅ The command executed (OpenCode applies it without streaming its " +
+      "result over ACP). Use /status or ask the agent to verify the effect."
+    )
+  }
+
   /**
    * Format /status response
    */
@@ -1147,6 +1160,13 @@ export abstract class BaseConnector<TSession extends BaseSession> {
       return await this.handleHelpCommand(sendFn, options?.openCodeCommands)
     }
 
+    // Operator-defined local commands (customCommands) run before OpenCode
+    // forwarding: they execute locally with no LLM involved.
+    const customCommand = this.resolveCustomCommand(cmdName, args)
+    if (customCommand) {
+      return await this.handleCustomCommand(id, customCommand, sendFn)
+    }
+
     if (this.isSessionPickerCommandName(cmdName) && !this.isSessionPickerEnabled()) {
       await sendFn(CommandHandler.formatUnknownCommandMessage(command))
       return true
@@ -1186,6 +1206,129 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     return true
   }
   
+  /**
+   * Resolve an optional per-room workspace binding for a thread/session id.
+   * Returns the absolute workspace path whose directory should host the ACP
+   * session (cwd), or null when the room has no binding. Added for the
+   * {workspace} placeholder of customCommands; PR #84 (per-room workspace
+   * binding) overrides it with the real resolution.
+   */
+  protected resolveSessionWorkspace(_id: string): string | null {
+    return null
+  }
+
+  /**
+   * True when the typed command name resolves to an operator-defined custom
+   * command (exact key or "_"-suffix prefix — see resolveCustomCommand).
+   * Connectors use it to route such messages into handleCommand instead of
+   * forwarding them to OpenCode as prompts.
+   */
+  protected isCustomCommand(cmdName: string): boolean {
+    return this.resolveCustomCommand(cmdName, []) !== null
+  }
+
+  /**
+   * Room identifier used for {roomId} placeholder substitution. Connectors
+   * with room-scoped session ids override this (the plain session id is a
+   * reasonable fallback otherwise).
+   */
+  protected roomIdFor(id: string): string {
+    return id
+  }
+
+  /**
+   * Resolve a custom command (chat-bridge.json `customCommands`) against the
+   * typed command name and arguments. Exact key match wins; otherwise a
+   * longest "_"-suffix prefix match applies, so `/profile_go_glm_and_free`
+   * resolves to the "profile" command with the implicit argument
+   * "go_glm_and_free" prepended to the explicit arguments.
+   */
+  protected resolveCustomCommand(
+    cmdName: string,
+    args: string[]
+  ): { name: string; args: string; config: CustomCommandConfig } | null {
+    const customCommands = getConfig().customCommands || {}
+    const keys = Object.keys(customCommands).filter((key) => customCommands[key]?.exec?.length > 0)
+    if (keys.length === 0) return null
+
+    const build = (name: string, argText: string) => ({
+      name,
+      args: argText,
+      config: customCommands[name],
+    })
+
+    if (customCommands[cmdName]) {
+      return build(cmdName, args.join(" ").trim())
+    }
+
+    const prefixed = keys
+      .filter((key) => cmdName.startsWith(`${key}_`) && cmdName.length > key.length + 1)
+      .sort((a, b) => b.length - a.length)[0]
+    if (!prefixed) return null
+
+    const implicitArg = cmdName.slice(prefixed.length + 1)
+    const explicitArgs = args.join(" ").trim()
+    return build(prefixed, explicitArgs ? `${implicitArg} ${explicitArgs}` : implicitArg)
+  }
+
+  private async handleCustomCommand(
+    id: string,
+    command: { name: string; args: string; config: CustomCommandConfig },
+    sendFn: (text: string) => Promise<void>
+  ): Promise<boolean> {
+    const config = command.config
+    const workspace = this.resolveSessionWorkspace(id)
+    if (!workspace && config.exec.some((part) => part.includes("{workspace}"))) {
+      await sendFn(
+        `No workspace is bound to this room (see "matrix.rooms" in chat-bridge.json); the {workspace} placeholder is unavailable.`,
+      )
+      return true
+    }
+
+    const argv = command.config.exec
+      .map((part: string) =>
+        part
+          .replace(/\{args\}/g, command.args)
+          .replace(/\{roomId\}/g, this.roomIdFor(id))
+          .replace(/\{threadId\}/g, id)
+          .replace(/\{workspace\}/g, workspace ?? ""),
+      )
+      .filter((part) => part !== "")
+
+    const timeoutMs = config.timeoutMs ?? 30_000
+    const maxOutputChars = config.maxOutputChars ?? 4000
+    const startedAt = Date.now()
+
+    try {
+      const output = await new Promise<string>((resolve, reject) => {
+        const child = spawn(argv[0], argv.slice(1), { timeout: timeoutMs })
+        let captured = ""
+        child.stdout.on("data", (data) => (captured += data.toString()))
+        child.stderr.on("data", (data) => (captured += data.toString()))
+        child.on("error", reject)
+        child.on("close", (code) => {
+          const trimmed = captured.trim()
+          resolve(
+            code === 0
+              ? trimmed
+              : `⚠️ ${command.name} exited with code ${code}:\n${trimmed}`,
+          )
+        })
+      })
+
+      let message = output || "(no output)"
+      if (message.length > maxOutputChars) {
+        message = `${message.slice(0, maxOutputChars)}\n… (truncated)`
+      }
+      await sendFn(message)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
+      await sendFn(this.userErrorMessage(`Command "${command.name}" failed after ${seconds}s.`, error))
+    }
+    return true
+  }
+
   private async handleProjectCommand(
     id: string,
     args: string[],
