@@ -165,6 +165,18 @@ describe("MatrixConnector custom commands + silent plugin commands", () => {
     expect(replies[0]).toContain("timed out after")
   })
 
+  test("runaway output is stopped at the capture limit", async () => {
+    const { connector } = fakeConnector("", {
+      customCommands: { flood: { exec: ["/usr/bin/yes"] } },
+    })
+    const replies = captureReplies(connector)
+
+    await handleCommand(connector, baseContext, "/flood")
+
+    expect(replies.length).toBe(1)
+    expect(replies[0]).toContain("capture limit")
+  })
+
   test("multibyte output survives capture and truncation", async () => {
     const { connector } = fakeConnector("", {
       customCommands: {

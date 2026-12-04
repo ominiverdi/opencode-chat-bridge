@@ -1380,8 +1380,12 @@ export abstract class BaseConnector<TSession extends BaseSession> {
           finishTimers()
           captured += decoder.decode()
           const trimmed = captured.trim()
+          const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
+          if (capped && !timedOut) {
+            resolve(`⚠️ ${command.name} output exceeded the 1 MB capture limit and was stopped after ${seconds}s:\n${trimmed}`)
+            return
+          }
           if (timedOut || signal === "SIGTERM" || signal === "SIGKILL") {
-            const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
             resolve(`⚠️ ${command.name} timed out after ${seconds}s${capped ? " (output exceeded the capture limit)" : ""}:\n${trimmed}`)
             return
           }

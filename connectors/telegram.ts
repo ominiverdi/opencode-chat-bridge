@@ -45,6 +45,7 @@ import {
   getSessionDir,
   ensureSessionDir,
 } from "../src"
+import { diagnoseEmptyResponse, isSilentCommandExecution } from "../src/acp-response-diagnostics"
 
 // =============================================================================
 // Configuration
@@ -1240,6 +1241,7 @@ export class TelegramConnector extends BaseConnector<ChatSession> {
       let responseBuffer = ""
       let toolResultsBuffer = ""
       let toolCallCount = 0
+      let imageCount = 0
       const sentToolOutputs = new Set<string>()
       const toolActivity = new ToolActivityController(config.toolMessages, {
         create: (text) => this.createToolActivityMessage(context, text),
@@ -1294,6 +1296,7 @@ export class TelegramConnector extends BaseConnector<ChatSession> {
         }
       }
       const imageHandler = async (image: ImageContent) => {
+        imageCount++
         this.log(`Received image: ${image.mimeType}`)
       }
       const permissionHandler = async (event: {
@@ -1313,7 +1316,9 @@ export class TelegramConnector extends BaseConnector<ChatSession> {
       client.on("permission_rejected", permissionHandler)
 
       try {
-        await client.prompt(query)
+        const promptStart = Date.now()
+        const acpResponse = await client.prompt(query)
+        const promptDurationMs = Date.now() - promptStart
 
         // Images from tool results (primary)
         const uploadedPaths = new Set<string>()
@@ -1362,6 +1367,20 @@ export class TelegramConnector extends BaseConnector<ChatSession> {
         if (cleanResponse) {
           session.outputChars += cleanResponse.length
           await this.sendReply(context, cleanResponse)
+        } else {
+          // A plugin command registered with ctx.command executes instantly and
+          // streams nothing back over ACP; report it instead of staying silent.
+          const diagnostic = diagnoseEmptyResponse(acpResponse, responseBuffer, cleanResponse)
+          if (isSilentCommandExecution({
+            diagnostic,
+            hadToolActivity: toolCallCount > 0,
+            imageCount,
+            promptDurationMs,
+            query,
+          })) {
+            this.log(`[ACP] Silent command execution (${promptDurationMs}ms) [${context.sessionId}]`)
+            await this.sendReply(context, CommandHandler.formatSilentCommandMessage())
+          }
         }
 
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
