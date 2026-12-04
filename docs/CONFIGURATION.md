@@ -98,6 +98,72 @@ Commands when enabled:
 
 `connectors` limits where the picker is available. If empty, all connectors may use it. Keep it disabled for shared rooms unless the session paths and history are safe to expose there.
 
+## Custom commands (`customCommands`)
+
+Operator-defined chat commands that execute a local program instead of talking
+to the LLM. Defined in `chat-bridge.json`:
+
+```json
+{
+  "customCommands": {
+    "profile": {
+      "exec": ["/home/user/bin/switch-oc-profile", "{args}"],
+      "description": "Switch model profile",
+      "timeoutMs": 30000,
+      "maxOutputChars": 4000
+    }
+  }
+}
+```
+
+- Invocation: `!oc /profile go_glm_and_free`, and the `_`-suffix form works too:
+  `!oc /profile_go_glm_and_free` resolves to the `profile` command with the
+  implicit argument `go_glm_and_free` (longest prefix wins; explicit arguments
+  are appended after the implicit one).
+- `exec` is an exact argv (never a shell string) with optional placeholders:
+  `{args}` (command arguments), `{roomId}`, `{threadId}` and `{workspace}`.
+  On Matrix `{roomId}` is the room ID, `{threadId}` is the full thread id
+  (`<roomId>:<threadRoot>` — equal to `{roomId}` when thread isolation is
+  off). `{workspace}` is the room's per-room workspace binding
+  (`matrix.rooms`): without that binding (or on a backend without the
+  feature) `{workspace}` resolves to nothing and the bridge replies with a
+  configuration hint instead of running the command.
+- stdout and stderr are captured (merged, trimmed, hard-capped at 1 MB —
+  past the cap the process is killed) and sent to the thread; a non-zero
+  exit code is rendered as `⚠️ <command> exited with code N`. Output is
+  truncated to `maxOutputChars` (default 4000, cut on code points); the
+  process gets SIGTERM after `timeoutMs` (default 30000) with a SIGKILL
+  escalation, and timeouts are reported as `⚠️ <command> timed out after Ns`.
+- One command runs per thread at a time (an in-flight command blocks the
+  next with a "still running" reply), and connectors that route custom
+  commands rate-limit their invocations per user like regular queries.
+- Regular access gates apply (`allowedUsers`); commands are defined only by
+  the operator in the config file, so anything they execute runs with the
+  bridge user's permissions.
+- **Web connector warning:** the web connector has no user authentication, so
+  anyone who can reach the web UI can invoke custom commands and execute
+  local programs. Do not configure `customCommands` when the web connector
+  is exposed to untrusted networks.
+
+### Plugin commands are silent over ACP
+
+OpenCode plugin commands registered with `ctx.command` (for example a
+`/profile_<name>` command from an OpenCode plugin) execute when forwarded as
+slash prompts, but their results are written to the session history only —
+OpenCode streams nothing back over ACP for them. The bridge detects this
+(instant empty `end_turn` on a slash prompt) and reports it instead of
+retrying with a fresh session. The per-room workspace binding feature
+(`matrix.rooms`) overrides the workspace resolution hook this detection
+builds on; in a standalone build without it the `{workspace}` placeholder
+stays inert (see above).
+
+```text
+✅ The command executed (OpenCode applies it without streaming its result
+over ACP). Use /status or ask the agent to verify the effect.
+```
+
+Use `customCommands` when the command's output must be visible in the chat.
+
 ## opencode.json (OpenCode backend)
 
 The `opencode.json` file defines the secure OpenCode agent configuration:

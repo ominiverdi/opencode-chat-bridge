@@ -184,6 +184,13 @@ class DiscordConnector extends BaseConnector<ChannelSession> {
 
     // Handle commands
     if (query.startsWith("/")) {
+      const cmdName = query.slice(1).split(" ")[0].toLowerCase()
+      // Custom commands execute a local process — rate-limit them like
+      // regular queries; built-in read-only bridge commands stay open.
+      if (this.isCustomCommand(cmdName) && !this.checkRateLimit(userId)) {
+        await message.reply("Please wait a few seconds before sending another message.")
+        return
+      }
       await this.handleCommand(channelId, query, async (text) => {
         await message.reply(text)
       })

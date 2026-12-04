@@ -43,6 +43,7 @@ import { getConfig } from "../src/config"
 import { marked } from "marked"
 import {
   BaseConnector,
+  CommandHandler,
   type BaseSession,
   parseCsvList,
   ToolActivityController,
@@ -99,7 +100,7 @@ import {
   buildThreadRelation,
   shouldHandleThreadReply,
 } from "./matrix-thread-helpers"
-import { diagnoseEmptyResponse } from "../src/acp-response-diagnostics"
+import { diagnoseEmptyResponse, isSilentCommandExecution } from "../src/acp-response-diagnostics"
 import { resolveMatrixAccessToken, writePrivateFileAtomically } from "./matrix-auth"
 
 // =============================================================================
@@ -443,7 +444,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     if (query.startsWith("/")) {
       const cmdName = query.slice(1).split(" ")[0].toLowerCase()
       const bridgeCommands = ["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"]
-      if (bridgeCommands.includes(cmdName)) {
+      if (bridgeCommands.includes(cmdName) || this.isCustomCommand(cmdName)) {
+        // Custom commands execute a local process — rate-limit them like
+        // regular queries; built-in read-only bridge commands stay open.
+        if (this.isCustomCommand(cmdName) && !this.checkRateLimit(message.sender)) return
         const openCodeCommands = existingSession?.client.availableCommands || []
         await this.handleCommand(context.sessionId, query, async (text) => {
           await this.sendNoticeReply(context, text)
@@ -579,9 +583,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       client.on("tool_activity", toolActivity.handleRevision)
 
       try {
+        const attemptStart = Date.now()
         const acpResponse = await client.prompt(query)
         return {
           acpResponse,
+          promptDurationMs: Date.now() - attemptStart,
           responseBuffer,
           chunkCount,
           toolCallCount,
@@ -629,6 +635,26 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           `tools=${attempt.toolCallCount} toolActivity=${attempt.hadToolActivity} ` +
           `images=${attempt.imageCount} [${context.sessionId}]`,
         )
+
+        // An instant empty end_turn with no tool activity is the signature of
+        // an OpenCode plugin command: it executed, its result lives in the
+        // session history, and OpenCode streams nothing back over ACP.
+        // Retrying with a fresh session would destroy the thread's session
+        // for nothing — report the silent execution instead.
+        if (isSilentCommandExecution({
+          diagnostic,
+          hadToolActivity: attempt.hadToolActivity,
+          imageCount: attempt.imageCount,
+          promptDurationMs: attempt.promptDurationMs,
+          query,
+        })) {
+          this.log(
+            `[ACP] Silent command execution (${attempt.promptDurationMs}ms) — ` +
+            `no retry, reporting instead [${context.sessionId}]`,
+          )
+          await this.sendReply(context, CommandHandler.formatSilentCommandMessage())
+          return
+        }
 
         if (!attempt.hadToolActivity && attempt.imageCount === 0) {
           this.log(`[ACP] Retrying once with a fresh client/session [${context.sessionId}]`)
@@ -729,6 +755,17 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       ...this.createBaseSession(client),
       lastEventIds: new Map(),
     }
+  }
+
+  /** Room ID of a thread session id (matrix ids contain colons; the thread
+   * suffix starts at the last ":$" occurrence). Used for {roomId}. */
+  private roomIdFromSessionId(id: string): string {
+    const threadSuffix = id.lastIndexOf(":$")
+    return threadSuffix > 0 ? id.slice(0, threadSuffix) : id
+  }
+
+  protected override roomIdFor(id: string): string {
+    return this.roomIdFromSessionId(id)
   }
 
   // ---------------------------------------------------------------------------

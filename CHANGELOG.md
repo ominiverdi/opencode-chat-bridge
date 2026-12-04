@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Operator-defined custom commands (`customCommands`)** - Map chat commands
+  (exact names or `command_<suffix>` forms) to local argv executions with
+  `{args}`/`{roomId}`/`{threadId}`/`{workspace}` placeholders — no LLM involved.
+- **Graceful handling of silent OpenCode plugin commands** - Plugin commands
+  forwarded as slash prompts (e.g. `/profile_<name>`) execute instantly and
+  stream nothing back over ACP; the bridge now reports that instead of
+  retrying with a fresh session (which silently discarded the thread's
+  session) and telling the user the backend failed.
+
 ## [0.7.1] - 2026-09-18
 
 ### Fixed

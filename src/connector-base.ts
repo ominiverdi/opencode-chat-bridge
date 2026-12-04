@@ -8,9 +8,10 @@
 
 import fs from "fs"
 import path from "path"
+import { spawn } from "child_process"
 import { createHash } from "crypto"
 import { ACPClient, type ACPSessionInfo, type ActivityEvent, type LoadedSessionHistoryItem, type OpenCodeCommand, type ToolActivityRevision } from "./acp-client"
-import { getConfig, type ACPConfig, type ToolMessageMode, type ToolMessagesConfig } from "./config"
+import { getConfig, type ACPConfig, type CustomCommandConfig, type ToolMessageMode, type ToolMessagesConfig } from "./config"
 import { ACPSessionStore } from "./session-store"
 import { 
   getSessionDir, 
@@ -526,6 +527,18 @@ export class SessionManager<T extends BaseSession> {
  */
 export class CommandHandler {
   /**
+   * Message for an OpenCode plugin command that executed without streaming:
+   * the effect applied, but OpenCode does not send the command's result over
+   * ACP (it stays in the session history only).
+   */
+  static formatSilentCommandMessage(): string {
+    return (
+      "✅ The command executed (OpenCode applies it without streaming its " +
+      "result over ACP). Use /status or ask the agent to verify the effect."
+    )
+  }
+
+  /**
    * Format /status response
    */
   static formatStatusMessage(messageCount: number, stats: SessionStats): string {
@@ -549,7 +562,8 @@ export class CommandHandler {
     trigger: string, 
     botName: string, 
     openCodeCommands?: { name: string; description: string }[],
-    sessionPickerEnabled = false
+    sessionPickerEnabled = false,
+    customCommands?: { name: string; description: string }[]
   ): string {
     let msg = `${botName} - OpenCode Chat Bridge\n\n`
     msg += `Bridge commands:\n`
@@ -571,6 +585,13 @@ export class CommandHandler {
       msg += `\nOpenCode commands:\n`
       for (const cmd of openCodeCommands) {
         msg += `- /${cmd.name} - ${cmd.description}\n`
+      }
+    }
+
+    if (customCommands && customCommands.length > 0) {
+      msg += `\nCustom commands (execute locally, no AI involved):\n`
+      for (const cmd of customCommands) {
+        msg += `- /${cmd.name} - ${cmd.description || "custom command"}\n`
       }
     }
     
@@ -1147,6 +1168,13 @@ export abstract class BaseConnector<TSession extends BaseSession> {
       return await this.handleHelpCommand(sendFn, options?.openCodeCommands)
     }
 
+    // Operator-defined local commands (customCommands) run before OpenCode
+    // forwarding: they execute locally with no LLM involved.
+    const customCommand = this.resolveCustomCommand(cmdName, args)
+    if (customCommand) {
+      return await this.handleCustomCommand(id, customCommand, sendFn)
+    }
+
     if (this.isSessionPickerCommandName(cmdName) && !this.isSessionPickerEnabled()) {
       await sendFn(CommandHandler.formatUnknownCommandMessage(command))
       return true
@@ -1186,6 +1214,204 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     return true
   }
   
+  /**
+   * Resolve an optional per-room workspace binding for a thread/session id.
+   * Returns the absolute workspace path whose directory should host the ACP
+   * session (cwd), or null when the room has no binding. Added for the
+   * {workspace} placeholder of customCommands; the per-room workspace
+   * binding feature (matrix.rooms) overrides it with the real resolution.
+   */
+  protected resolveSessionWorkspace(_id: string): string | null {
+    return null
+  }
+
+  /**
+   * True when the typed command name resolves to an operator-defined custom
+   * command (exact key or "_"-suffix prefix — see resolveCustomCommand).
+   * Connectors use it to route such messages into handleCommand instead of
+   * forwarding them to OpenCode as prompts.
+   */
+  protected isCustomCommand(cmdName: string): boolean {
+    return this.resolveCustomCommand(cmdName, []) !== null
+  }
+
+  /**
+   * Room identifier used for {roomId} placeholder substitution. Connectors
+   * with room-scoped session ids override this (the plain session id is a
+   * reasonable fallback otherwise).
+   */
+  protected roomIdFor(id: string): string {
+    return id
+  }
+
+  /**
+   * Resolve a custom command (chat-bridge.json `customCommands`) against the
+   * typed command name and arguments. Exact key match wins; otherwise a
+   * longest "_"-suffix prefix match applies, so `/profile_go_glm_and_free`
+   * resolves to the "profile" command with the implicit argument
+   * "go_glm_and_free" prepended to the explicit arguments.
+   */
+  protected resolveCustomCommand(
+    cmdName: string,
+    args: string[]
+  ): { name: string; args: string; config: CustomCommandConfig } | null {
+    const customCommands = getConfig().customCommands || {}
+    const keys = Object.keys(customCommands).filter((key) =>
+      Object.hasOwn(customCommands, key) &&
+      (customCommands[key]?.exec?.length ?? 0) > 0,
+    )
+    if (keys.length === 0) return null
+
+    const build = (name: string, argText: string) => ({
+      name,
+      args: argText,
+      config: customCommands[name],
+    })
+
+    if (Object.hasOwn(customCommands, cmdName)) {
+      return build(cmdName, args.join(" ").trim())
+    }
+
+    const prefixed = keys
+      .filter((key) => cmdName.startsWith(`${key}_`) && cmdName.length > key.length + 1)
+      .sort((a, b) => b.length - a.length)[0]
+    if (!prefixed) return null
+
+    const implicitArg = cmdName.slice(prefixed.length + 1)
+    const explicitArgs = args.join(" ").trim()
+    return build(prefixed, explicitArgs ? `${implicitArg} ${explicitArgs}` : implicitArg)
+  }
+
+  private async handleCustomCommand(
+    id: string,
+    command: { name: string; args: string; config: CustomCommandConfig },
+    sendFn: (text: string) => Promise<void>
+  ): Promise<boolean> {
+    if (this.isQueryActive(id)) {
+      await sendFn("A command is still running in this thread. Wait for it to finish.")
+      return true
+    }
+
+    const markDone = this.markQueryActive(id, () => {})
+    try {
+      return await this.executeCustomCommand(id, command, sendFn)
+    } finally {
+      this.markQueryDone(id, markDone)
+    }
+  }
+
+  private async executeCustomCommand(
+    id: string,
+    command: { name: string; args: string; config: CustomCommandConfig },
+    sendFn: (text: string) => Promise<void>
+  ): Promise<boolean> {
+    const config = command.config
+    const workspace = this.resolveSessionWorkspace(id)
+    if (!workspace && config.exec.some((part) => part.includes("{workspace}"))) {
+      await sendFn(
+        `No workspace is bound to this room (see "matrix.rooms" in chat-bridge.json); the {workspace} placeholder is unavailable.`,
+      )
+      return true
+    }
+
+    const argv = command.config.exec
+      .map((part: string) =>
+        part
+          .replace(/\{args\}/g, command.args)
+          .replace(/\{roomId\}/g, this.roomIdFor(id))
+          .replace(/\{threadId\}/g, id)
+          .replace(/\{workspace\}/g, workspace ?? ""),
+      )
+    // Empty argv items are the operator's business (positional placeholders);
+    // only the executable itself must be non-empty.
+    if (!argv[0]) {
+      await sendFn(`Custom command "${command.name}" resolved to an empty executable — check its "exec" entries and placeholders.`)
+      return true
+    }
+
+    const timeoutMs = config.timeoutMs ?? 30_000
+    const maxOutputChars = config.maxOutputChars ?? 4000
+    const startedAt = Date.now()
+
+    try {
+      const output = await new Promise<string>((resolve, reject) => {
+        // Streaming UTF-8 decoding: a multibyte code point split across
+        // stdout chunks must not turn into U+FFFD garbage.
+        const decoder = new TextDecoder()
+        let captured = ""
+        // Hard cap on captured bytes: past it, appending stops and the child
+        // is killed so a runaway command cannot exhaust memory.
+        const captureLimitBytes = 1024 * 1024
+        let capped = false
+        let timedOut = false
+        let sigtermTimer: ReturnType<typeof setTimeout> | null = null
+        let sigkillTimer: ReturnType<typeof setTimeout> | null = null
+
+        const child = spawn(argv[0], argv.slice(1))
+        const capture = (data: Uint8Array) => {
+          if (capped) return
+          captured += decoder.decode(data, { stream: true })
+          if (captured.length >= captureLimitBytes) {
+            capped = true
+            captured = captured.slice(0, captureLimitBytes)
+            child.kill("SIGKILL")
+          }
+        }
+        child.stdout?.on("data", capture)
+        child.stderr?.on("data", capture)
+
+        // SIGTERM at the timeout, SIGKILL escalation, so a stuck child cannot
+        // hang the thread forever.
+        const finishTimers = () => {
+          if (sigtermTimer) clearTimeout(sigtermTimer)
+          if (sigkillTimer) clearTimeout(sigkillTimer)
+        }
+        sigtermTimer = setTimeout(() => {
+          timedOut = true
+          child.kill("SIGTERM")
+          sigkillTimer = setTimeout(() => child.kill("SIGKILL"), 5000)
+        }, timeoutMs)
+
+        child.on("error", (error) => {
+          finishTimers()
+          reject(error)
+        })
+        child.on("close", (code, signal) => {
+          finishTimers()
+          captured += decoder.decode()
+          const trimmed = captured.trim()
+          const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
+          if (capped && !timedOut) {
+            resolve(`⚠️ ${command.name} output exceeded the 1 MB capture limit and was stopped after ${seconds}s:\n${trimmed}`)
+            return
+          }
+          if (timedOut || signal === "SIGTERM" || signal === "SIGKILL") {
+            resolve(`⚠️ ${command.name} timed out after ${seconds}s${capped ? " (output exceeded the capture limit)" : ""}:\n${trimmed}`)
+            return
+          }
+          resolve(
+            code === 0
+              ? trimmed
+              : `⚠️ ${command.name} exited with code ${code}:\n${trimmed}`,
+          )
+        })
+      })
+
+      // Truncate by code points so a cut inside a multibyte character or an
+      // emoji cannot produce replacement garbage.
+      let message = output || "(no output)"
+      const outputChars = Array.from(message)
+      if (outputChars.length > maxOutputChars) {
+        message = `${outputChars.slice(0, maxOutputChars).join("")}\n… (truncated)`
+      }
+      await sendFn(message)
+    } catch (error) {
+      const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
+      await sendFn(this.userErrorMessage(`Command "${command.name}" failed after ${seconds}s.`, error))
+    }
+    return true
+  }
+
   private async handleProjectCommand(
     id: string,
     args: string[],
@@ -1779,11 +2005,14 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     sendFn: (text: string) => Promise<void>,
     openCodeCommands?: OpenCodeCommand[]
   ): Promise<boolean> {
+    const customCommands = Object.entries(getConfig().customCommands || {})
+      .map(([name, config]) => ({ name, description: config.description || "" }))
     const message = CommandHandler.formatHelpMessage(
       this.config.trigger,
       this.config.botName,
       openCodeCommands,
-      this.isSessionPickerEnabled()
+      this.isSessionPickerEnabled(),
+      customCommands
     )
     await sendFn(message)
     return true

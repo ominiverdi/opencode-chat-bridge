@@ -41,6 +41,21 @@ export interface MattermostConfig {
   threadIsolation: boolean // true: per-thread sessions + thread replies, false: per-channel
 }
 
+/**
+ * Operator-defined chat command executed locally (no LLM involved).
+ * `exec` is an exact argv — never a shell string — with optional
+ * placeholders: {args} (command arguments), {roomId}, {threadId} and
+ * {workspace} (the room's per-room workspace binding, if any).
+ */
+export interface CustomCommandConfig {
+  exec: string[]
+  description?: string
+  /** Kill the process after this many ms (default 30000). */
+  timeoutMs?: number
+  /** Truncate captured output to this many chars (default 4000). */
+  maxOutputChars?: number
+}
+
 export interface WhatsAppConfig {
   enabled: boolean
   authFolder: string
@@ -146,6 +161,7 @@ export interface ChatBridgeConfig {
   trigger: string
   rateLimitSeconds: number
   sessionStorePath: string
+  customCommands: Record<string, CustomCommandConfig>
   defaultAgent: string | null
   toolMessages: ToolMessagesConfig
   verboseErrors: boolean  // Send detailed error messages to the user
@@ -166,6 +182,7 @@ const defaultConfig: ChatBridgeConfig = {
   trigger: "!oc",
   rateLimitSeconds: 5,
   sessionStorePath: "./.opencode/chat-sessions.json",
+  customCommands: {},  // Operator-defined local commands; see docs/CONFIGURATION.md
   defaultAgent: null,
   verboseErrors: false,
   toolMessages: {
@@ -310,6 +327,43 @@ function deepMerge<T>(target: T, source: Partial<T>): T {
   return result
 }
 
+
+function normalizeCustomCommands(config: ChatBridgeConfig): void {
+  const raw = config.customCommands
+  if (!raw || typeof raw !== "object") {
+    config.customCommands = {}
+    return
+  }
+
+  const cleaned: Record<string, CustomCommandConfig> = {}
+  for (const [name, value] of Object.entries(raw)) {
+    if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(name)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — name must match [a-zA-Z][a-zA-Z0-9_-]*`)
+      continue
+    }
+    if (!value || typeof value !== "object" || !Array.isArray(value.exec) ||
+        value.exec.length === 0 || !value.exec.every((part: unknown) => typeof part === "string" && part.length > 0)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — "exec" must be a non-empty array of non-empty strings`)
+      continue
+    }
+    if (value.timeoutMs !== undefined && (typeof value.timeoutMs !== "number" || !Number.isFinite(value.timeoutMs) || value.timeoutMs <= 0)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — "timeoutMs" must be a positive number`)
+      continue
+    }
+    if (value.maxOutputChars !== undefined && (typeof value.maxOutputChars !== "number" || !Number.isFinite(value.maxOutputChars) || value.maxOutputChars <= 0)) {
+      console.warn(`[CONFIG] customCommands: dropping "${name}" — "maxOutputChars" must be a positive number`)
+      continue
+    }
+    cleaned[name] = {
+      exec: value.exec,
+      description: typeof value.description === "string" ? value.description : undefined,
+      timeoutMs: value.timeoutMs,
+      maxOutputChars: value.maxOutputChars,
+    }
+  }
+  config.customCommands = cleaned
+}
+
 const TOOL_MESSAGE_MODES = new Set<ToolMessageMode>(["off", "events", "status", "trace"])
 
 function normalizeToolMessages(config: ChatBridgeConfig): void {
@@ -379,8 +433,9 @@ let cachedConfig: ChatBridgeConfig | null = null
 export function loadConfig(configPath?: string): ChatBridgeConfig {
   if (cachedConfig) return cachedConfig
   
-  const searchPaths = configPath 
-    ? [configPath]
+  const explicitPath = configPath || process.env.CHAT_BRIDGE_CONFIG
+  const searchPaths = explicitPath
+    ? [explicitPath]
     : [path.join(process.cwd(), "chat-bridge.json")]
   
   for (const filePath of searchPaths) {
@@ -404,6 +459,7 @@ export function loadConfig(configPath?: string): ChatBridgeConfig {
         cachedConfig = deepMerge(defaultConfig, substituted)
         normalizeToolMessages(cachedConfig)
         normalizeWebAttachments(cachedConfig)
+        normalizeCustomCommands(cachedConfig)
         console.log(`[CONFIG] Loaded from ${filePath}`)
         return cachedConfig
       } catch (err) {
@@ -416,6 +472,7 @@ export function loadConfig(configPath?: string): ChatBridgeConfig {
   cachedConfig = deepMerge(defaultConfig, {})
   normalizeToolMessages(cachedConfig)
   normalizeWebAttachments(cachedConfig)
+  normalizeCustomCommands(cachedConfig)
   return cachedConfig
 }
 

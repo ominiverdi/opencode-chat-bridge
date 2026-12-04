@@ -22,6 +22,12 @@
     "backendId": "opencode",
     "profileDir": ""
   },
+  "customCommands": {
+    "uptime": {
+      "exec": ["/usr/bin/uptime"],
+      "description": "Show the machine uptime"
+    }
+  },
   "matrix": {
     "enabled": false,
     "homeserver": "https://matrix.org",

@@ -26,6 +26,7 @@ import { ACPClient, type ImageContent } from "../src"
 import { getConfig } from "../src/config"
 import {
   BaseConnector,
+  CommandHandler,
   type BaseSession,
   parseCsvList,
   ToolActivityController,
@@ -34,6 +35,7 @@ import {
   removeImageMarkers,
   sanitizeServerPaths,
 } from "../src"
+import { diagnoseEmptyResponse, isSilentCommandExecution } from "../src/acp-response-diagnostics"
 
 // =============================================================================
 // Configuration
@@ -508,7 +510,10 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
       if (query.startsWith("/")) {
         const cmdName = query.slice(1).split(" ")[0].toLowerCase()
         const bridgeCommands = ["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"]
-        if (bridgeCommands.includes(cmdName)) {
+        if (bridgeCommands.includes(cmdName) || this.isCustomCommand(cmdName)) {
+          // Custom commands execute a local process — rate-limit them like
+          // regular queries; built-in read-only bridge commands stay open.
+          if (this.isCustomCommand(cmdName) && !this.checkRateLimit(context.userId)) return
           const openCodeCommands = existingSession?.client.availableCommands || []
           await this.handleCommand(context.sessionId, query, async (text) => {
             await this.sendReply(context, text)
@@ -568,6 +573,7 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
     let responseBuffer = ""
     let toolResultsBuffer = ""
     let toolCallCount = 0
+    let imageCount = 0
     const sentToolOutputs = new Set<string>()
     const toolActivity = new ToolActivityController(config.toolMessages, {
       create: async (text) => {
@@ -642,6 +648,7 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
     }
 
     const imageHandler = async (image: ImageContent) => {
+      imageCount++
       this.log(`Received image: ${image.mimeType}`)
     }
 
@@ -658,7 +665,9 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
     client.on("permission_rejected", permissionHandler)
 
     try {
-      await client.prompt(query)
+      const promptStart = Date.now()
+      const acpResponse = await client.prompt(query)
+      const promptDurationMs = Date.now() - promptStart
 
       // Process images from tool results
       const uploadedPaths = new Set<string>()
@@ -686,6 +695,20 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
         await this.sendReply(context, cleanResponse)
+      } else {
+        // A plugin command registered with ctx.command executes instantly and
+        // streams nothing back over ACP; report it instead of staying silent.
+        const diagnostic = diagnoseEmptyResponse(acpResponse, responseBuffer, cleanResponse)
+        if (isSilentCommandExecution({
+          diagnostic,
+          hadToolActivity: toolCallCount > 0,
+          imageCount,
+          promptDurationMs,
+          query,
+        })) {
+          this.log(`[ACP] Silent command execution (${promptDurationMs}ms) [${context.sessionId}]`)
+          await this.sendReply(context, CommandHandler.formatSilentCommandMessage())
+        }
       }
 
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
