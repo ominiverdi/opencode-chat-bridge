@@ -39,7 +39,7 @@ import {
 } from "matrix-bot-sdk"
 
 import { ACPClient, type ImageContent } from "../src"
-import { getConfig } from "../src/config"
+import { getConfig, type RoomWorkspaceBinding } from "../src/config"
 import { marked } from "marked"
 import {
   BaseConnector,
@@ -729,6 +729,67 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       ...this.createBaseSession(client),
       lastEventIds: new Map(),
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-room workspace bindings
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Resolve the per-room workspace binding for a session id.
+   *
+   * Session ids are `${roomId}:${threadRootId}` with thread isolation on
+   * (the plain roomId with it off). Bindings are keyed by roomId, so the
+   * lookup first tries the full id, then strips the thread root suffix —
+   * Matrix room ids contain colons, but event ids always start with "$",
+   * so the suffix boundary is the last ":$" occurrence. The roomId form
+   * always wins over any future key variant; room display names are NOT
+   * matched (they are not trivially available per message).
+   */
+  protected override resolveSessionWorkspace(id: string): string | null {
+    const rooms = this.roomBindings()
+    const binding = rooms[id] ?? rooms[this.roomIdFromSessionId(id)]
+    if (!binding || typeof binding.workspace !== "string" || !binding.workspace) return null
+
+    const workspace = path.resolve(binding.workspace)
+    if (!fs.existsSync(workspace) || !fs.statSync(workspace).isDirectory()) {
+      this.logError(
+        `Room workspace binding for ${id} points to a missing directory: ${workspace} — ` +
+        "falling back to the default cache workspace",
+      )
+      return null
+    }
+
+    // Optional AGENTS.md seeding: only when the workspace has none of its
+    // own. This intentionally writes into the workspace (documented side
+    // effect — typically the user's repo); an existing AGENTS.md is never
+    // touched, and a missing agentsMd source just logs.
+    if (binding.agentsMd) {
+      const targetAgentsMd = path.join(workspace, "AGENTS.md")
+      if (!fs.existsSync(targetAgentsMd)) {
+        const sourceAgentsMd = path.resolve(binding.agentsMd)
+        if (fs.existsSync(sourceAgentsMd)) {
+          fs.copyFileSync(sourceAgentsMd, targetAgentsMd)
+          this.log(`Copied AGENTS.md (${sourceAgentsMd}) into room workspace: ${workspace}`)
+        } else {
+          this.logError(
+            `Room workspace binding agentsMd not found: ${sourceAgentsMd} — continuing without seeding`,
+          )
+        }
+      }
+    }
+
+    return workspace
+  }
+
+  /** Per-room workspace bindings from the config (overridable in tests). */
+  protected roomBindings(): Record<string, RoomWorkspaceBinding> {
+    return config.matrix.rooms || {}
+  }
+
+  private roomIdFromSessionId(id: string): string {
+    const threadSuffix = id.lastIndexOf(":$")
+    return threadSuffix > 0 ? id.slice(0, threadSuffix) : id
   }
 
   // ---------------------------------------------------------------------------

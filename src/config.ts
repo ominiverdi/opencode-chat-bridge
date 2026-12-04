@@ -7,6 +7,13 @@
 import * as fs from "fs"
 import * as path from "path"
 
+export interface RoomWorkspaceBinding {
+  /** Absolute path used as the ACP session cwd for this room's sessions. */
+  workspace: string
+  /** Optional AGENTS.md copied into the workspace when it has no AGENTS.md of its own. */
+  agentsMd?: string
+}
+
 export interface MatrixConfig {
   enabled: boolean
   homeserver: string
@@ -26,6 +33,12 @@ export interface MatrixConfig {
   formatHtml: boolean
   threadIsolation: boolean  // true: per-thread sessions + thread replies, false: per-room
   respondToThreadReplies: boolean // Forward plain replies in active threads
+  /**
+   * Optional per-room workspace bindings, keyed by room ID ("!x:y:server").
+   * Bound rooms run their ACP sessions with cwd = workspace instead of the
+   * per-thread cache workspace; see docs/CONFIGURATION.md.
+   */
+  rooms?: Record<string, RoomWorkspaceBinding>
 }
 
 export interface MattermostConfig {
@@ -205,6 +218,7 @@ const defaultConfig: ChatBridgeConfig = {
     formatHtml: false,
     threadIsolation: true,  // Per-thread sessions by default
     respondToThreadReplies: true,
+    rooms: {},  // Optional per-room workspace bindings ("!roomId" -> {workspace, agentsMd?})
   },
   mattermost: {
     enabled: false,

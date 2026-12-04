@@ -40,7 +40,13 @@
     "allowedUsers": [],
     "formatHtml": false,
     "threadIsolation": true,
-    "respondToThreadReplies": true
+    "respondToThreadReplies": true,
+    "rooms": {
+      "!exampleRoomId:example.org": {
+        "workspace": "/absolute/path/to/repo",
+        "agentsMd": "/absolute/path/to/AGENTS.md"
+      }
+    }
   },
   "mattermost": {
     "enabled": false,
