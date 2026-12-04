@@ -135,8 +135,8 @@ to the LLM. Defined in `chat-bridge.json`:
   process gets SIGTERM after `timeoutMs` (default 30000) with a SIGKILL
   escalation, and timeouts are reported as `⚠️ <command> timed out after Ns`.
 - One command runs per thread at a time (an in-flight command blocks the
-  next with a "still running" reply), and Matrix rate-limits custom command
-  invocations per user like regular queries.
+  next with a "still running" reply), and connectors that route custom
+  commands rate-limit their invocations per user like regular queries.
 - Regular access gates apply (`allowedUsers`); commands are defined only by
   the operator in the config file, so anything they execute runs with the
   bridge user's permissions.

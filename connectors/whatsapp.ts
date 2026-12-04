@@ -323,6 +323,10 @@ class WhatsAppConnector extends BaseConnector<ChatSession> {
 
     // Handle commands
     if (query.startsWith("/")) {
+      const cmdName = query.slice(1).split(" ")[0].toLowerCase()
+      // Custom commands execute a local process — rate-limit them like
+      // regular queries; built-in read-only bridge commands stay open.
+      if (this.isCustomCommand(cmdName) && !this.checkRateLimit(senderId)) return
       await this.handleCommand(chatId, query, async (text) => {
         await this.sendMessage(chatId, text)
       })

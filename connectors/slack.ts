@@ -330,6 +330,10 @@ export class SlackConnector extends BaseConnector<ChannelSession> {
 
       // Handle commands
       if (query.startsWith("/")) {
+        const cmdName = query.slice(1).split(" ")[0].toLowerCase()
+        // Custom commands execute a local process — rate-limit them like
+        // regular queries; built-in read-only bridge commands stay open.
+        if (this.isCustomCommand(cmdName) && !this.checkRateLimit(context.userId)) return
         await this.handleCommand(sessionId, query, async (text) => {
           await this.sendReply(client, context, text)
         })
